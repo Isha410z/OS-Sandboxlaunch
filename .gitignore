@@ -1,0 +1,5 @@
+sandbox
+tests/loop
+tests/memhog
+logs/*.log
+*.o
