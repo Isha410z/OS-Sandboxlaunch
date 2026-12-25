@@ -8,6 +8,7 @@
 #include <csignal>
 #include <ctime>
 #include <cerrno>
+#include <fcntl.h>
 #include <pthread.h>
 #include <unistd.h>
 #include <sys/types.h>
@@ -16,6 +17,36 @@
 #include <sys/resource.h>
 
 using namespace std;
+
+// ---------- Message that the child sends through the pipe ----------
+
+struct SetupError {
+    int stage;   // which setup step failed
+    int err;     // the errno value of the failure
+};
+
+enum { STAGE_CPU = 1, STAGE_MEM, STAGE_PROCS, STAGE_FSIZE, STAGE_EXEC };
+
+const char *stage_text(int stage) {
+    switch (stage) {
+        case STAGE_CPU:   return "set the CPU limit";
+        case STAGE_MEM:   return "set the memory limit";
+        case STAGE_PROCS: return "set the process limit";
+        case STAGE_FSIZE: return "set the file size limit";
+        case STAGE_EXEC:  return "run the program";
+        default:          return "complete setup";
+    }
+}
+
+// Called in the child when a setup step fails: send the error, then exit
+void report_and_exit(int fd, int stage, int exit_code) {
+    SetupError e;
+    e.stage = stage;
+    e.err = errno;   // read errno first, before any other call changes it
+    ssize_t ignored = write(fd, &e, sizeof(e));
+    (void)ignored;
+    _exit(exit_code);
+}
 
 // ---------- Shared data (used by the main thread AND the monitor thread) ----------
 
@@ -34,7 +65,7 @@ struct MonitorData {
 
 MonitorData mon;
 
-// ---------- Signal handling for the time limit (same as Phase 2) ----------
+// ---------- Signal handling for the time limit ----------
 
 pid_t child_pid = 0;
 volatile sig_atomic_t timed_out = 0;
@@ -49,7 +80,6 @@ void on_alarm(int sig) {
 
 // ---------- Reading information from /proc ----------
 
-// Reads the "VmRSS:" line of /proc/<pid>/status (real memory in KB)
 bool read_rss_kb(pid_t pid, long &rss_kb) {
     string path = "/proc/" + to_string(pid) + "/status";
     ifstream f(path.c_str());
@@ -66,7 +96,6 @@ bool read_rss_kb(pid_t pid, long &rss_kb) {
     return false;
 }
 
-// Reads user + system CPU time from /proc/<pid>/stat
 bool read_cpu_seconds(pid_t pid, double &seconds) {
     string path = "/proc/" + to_string(pid) + "/stat";
     ifstream f(path.c_str());
@@ -76,8 +105,6 @@ bool read_cpu_seconds(pid_t pid, double &seconds) {
     string line;
     getline(f, line);
 
-    // The program name is inside (...) and may contain spaces,
-    // so we start reading after the LAST ')'
     size_t pos = line.rfind(')');
     if (pos == string::npos) {
         return false;
@@ -98,7 +125,6 @@ bool read_cpu_seconds(pid_t pid, double &seconds) {
 void *monitor_thread(void *arg) {
     (void)arg;
 
-    // Do not let SIGALRM interrupt this thread. The main thread handles it.
     sigset_t set;
     sigemptyset(&set);
     sigaddset(&set, SIGALRM);
@@ -106,7 +132,6 @@ void *monitor_thread(void *arg) {
 
     int tick = 0;
     while (true) {
-        // Is the program still running?
         pthread_mutex_lock(&mon.lock);
         bool running = mon.running;
         pthread_mutex_unlock(&mon.lock);
@@ -120,7 +145,6 @@ void *monitor_thread(void *arg) {
         bool got_cpu = read_cpu_seconds(mon.pid, cpu);
 
         if (got_rss && got_cpu) {
-            // Critical section: update the shared data
             pthread_mutex_lock(&mon.lock);
             mon.cur_rss_kb = rss;
             if (rss > mon.peak_rss_kb) {
@@ -129,7 +153,6 @@ void *monitor_thread(void *arg) {
             mon.cpu_seconds = cpu;
             mon.samples++;
 
-            // Enforce the real-memory limit
             if (mon.running && mon.rss_limit_kb > 0 &&
                 rss > mon.rss_limit_kb && !mon.rss_exceeded) {
                 mon.rss_exceeded = true;
@@ -137,7 +160,6 @@ void *monitor_thread(void *arg) {
             }
             pthread_mutex_unlock(&mon.lock);
 
-            // Live status line, once per second (10 readings)
             if (mon.live && tick % 10 == 0) {
                 printf("[MONITOR] memory %.1f MB, CPU time %.2f s\n",
                        rss / 1024.0, cpu);
@@ -145,13 +167,13 @@ void *monitor_thread(void *arg) {
             }
         }
 
-        usleep(100000);   // wait 0.1 seconds
+        usleep(100000);
         tick++;
     }
     return NULL;
 }
 
-// ---------- Helper functions from Phase 3 ----------
+// ---------- Helper functions ----------
 
 void print_usage(const char *name) {
     cerr << "Usage: " << name << " [options] <program> [arguments...]" << endl;
@@ -175,16 +197,12 @@ bool parse_number(const char *text, long &value) {
     return true;
 }
 
-bool set_limit(int resource, rlim_t soft, rlim_t hard, const char *name) {
+// Sets one resource limit. Returns false on failure (errno is kept).
+bool set_limit(int resource, rlim_t soft, rlim_t hard) {
     struct rlimit rl;
     rl.rlim_cur = soft;
     rl.rlim_max = hard;
-    if (setrlimit(resource, &rl) != 0) {
-        cerr << "sandbox: cannot set " << name << " limit: "
-             << strerror(errno) << endl;
-        return false;
-    }
-    return true;
+    return setrlimit(resource, &rl) == 0;
 }
 
 // ---------- main ----------
@@ -240,7 +258,15 @@ int main(int argc, char *argv[]) {
     sa.sa_flags = 0;
     sigaction(SIGALRM, &sa, NULL);
 
-    // 3. Create the child process
+    // 3. Create the pipe BEFORE fork. O_CLOEXEC closes both ends
+    //    automatically when the child calls a successful exec.
+    int pipefd[2];
+    if (pipe2(pipefd, O_CLOEXEC) < 0) {
+        perror("sandbox: pipe failed");
+        return 1;
+    }
+
+    // 4. Create the child process
     pid_t pid = fork();
 
     if (pid < 0) {
@@ -248,38 +274,71 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    // 4. Child: build the cage, then become the target program
+    // 5. Child: build the cage, then become the target program.
+    //    On any failure, report it through the pipe.
     if (pid == 0) {
-        set_limit(RLIMIT_CORE, 0, 0, "core dump");
+        close(pipefd[0]);   // the child only writes
+
+        set_limit(RLIMIT_CORE, 0, 0);   // no core dump files
 
         if (cpu_limit > 0 &&
-            !set_limit(RLIMIT_CPU, cpu_limit, cpu_limit + 1, "CPU")) {
-            _exit(126);
+            !set_limit(RLIMIT_CPU, cpu_limit, cpu_limit + 1)) {
+            report_and_exit(pipefd[1], STAGE_CPU, 126);
         }
         if (mem_limit > 0) {
             rlim_t bytes = (rlim_t)mem_limit * 1024 * 1024;
-            if (!set_limit(RLIMIT_AS, bytes, bytes, "memory")) {
-                _exit(126);
+            if (!set_limit(RLIMIT_AS, bytes, bytes)) {
+                report_and_exit(pipefd[1], STAGE_MEM, 126);
             }
         }
         if (proc_limit > 0 &&
-            !set_limit(RLIMIT_NPROC, proc_limit, proc_limit, "process")) {
-            _exit(126);
+            !set_limit(RLIMIT_NPROC, proc_limit, proc_limit)) {
+            report_and_exit(pipefd[1], STAGE_PROCS, 126);
         }
         if (fsize_limit > 0) {
             rlim_t bytes = (rlim_t)fsize_limit * 1024 * 1024;
-            if (!set_limit(RLIMIT_FSIZE, bytes, bytes, "file size")) {
-                _exit(126);
+            if (!set_limit(RLIMIT_FSIZE, bytes, bytes)) {
+                report_and_exit(pipefd[1], STAGE_FSIZE, 126);
             }
         }
 
         execvp(argv[prog_index], &argv[prog_index]);
-        perror("sandbox: cannot run program");
-        _exit(127);
+
+        // Only reached if execvp FAILED
+        report_and_exit(pipefd[1], STAGE_EXEC, 127);
     }
 
-    // 5. Parent: show the rules
+    // 6. Parent: close its copy of the write end. If we forgot this,
+    //    read() below would never see end-of-file.
+    close(pipefd[1]);
     child_pid = pid;
+
+    SetupError err;
+    ssize_t got;
+    do {
+        got = read(pipefd[0], &err, sizeof(err));
+    } while (got < 0 && errno == EINTR);
+    close(pipefd[0]);
+
+    if (got < 0) {
+        perror("sandbox: cannot read from pipe");
+        kill(pid, SIGKILL);
+        waitpid(pid, NULL, 0);
+        return 1;
+    }
+    if (got == (ssize_t)sizeof(err)) {
+        // The child sent an error message: setup failed
+        waitpid(pid, NULL, 0);   // collect the child (no zombie)
+        cerr << "[SANDBOX] SETUP FAILED: cannot " << stage_text(err.stage)
+             << ": " << strerror(err.err) << endl;
+        if (err.stage == STAGE_EXEC) {
+            cerr << "[SANDBOX]   program: " << argv[prog_index] << endl;
+        }
+        return 1;
+    }
+    // got == 0 means end-of-file: execvp worked, the program is running
+
+    // 7. Show the rules
     cout << "[SANDBOX] Started process " << pid << endl;
     if (time_limit > 0)  cout << "[SANDBOX]   time limit:   " << time_limit << " s (real time)" << endl;
     if (cpu_limit > 0)   cout << "[SANDBOX]   CPU limit:    " << cpu_limit << " s" << endl;
@@ -288,7 +347,7 @@ int main(int argc, char *argv[]) {
     if (proc_limit > 0)  cout << "[SANDBOX]   processes:    " << proc_limit << endl;
     if (fsize_limit > 0) cout << "[SANDBOX]   file size:    " << fsize_limit << " MB" << endl;
 
-    // 6. Parent: start the monitor thread (after fork, so the child never has it)
+    // 8. Start the monitor thread
     pthread_mutex_init(&mon.lock, NULL);
     mon.pid = pid;
     mon.running = true;
@@ -315,7 +374,7 @@ int main(int argc, char *argv[]) {
         alarm((unsigned int)time_limit);
     }
 
-    // 7. Parent: wait for the child
+    // 9. Wait for the child
     int status = 0;
     struct rusage usage;
     memset(&usage, 0, sizeof(usage));
@@ -332,7 +391,7 @@ int main(int argc, char *argv[]) {
     alarm(0);
     time_t elapsed = time(NULL) - start;
 
-    // 8. Stop the monitor thread and wait for it to finish
+    // 10. Stop the monitor thread
     if (monitor_started) {
         pthread_mutex_lock(&mon.lock);
         mon.running = false;
@@ -341,7 +400,7 @@ int main(int argc, char *argv[]) {
     }
     pthread_mutex_destroy(&mon.lock);
 
-    // 9. Report how the child ended
+    // 11. Report how the child ended
     if (WIFEXITED(status)) {
         int code = WEXITSTATUS(status);
         cout << "[SANDBOX] Process exited normally with code " << code << endl;
