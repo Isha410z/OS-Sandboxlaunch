@@ -3,3 +3,5 @@ tests/loop
 tests/memhog
 logs/*.log
 *.o
+tests/forkbomb
+tests/filewriter
