@@ -1,5 +1,5 @@
 CXX = g++
-CXXFLAGS = -std=c++11 -Wall -Wextra -g
+CXXFLAGS = -std=c++11 -Wall -Wextra -g -pthread
 
 TESTS = tests/loop tests/memhog tests/forkbomb tests/filewriter
 
