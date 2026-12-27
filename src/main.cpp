@@ -24,6 +24,7 @@
 using namespace std;
 
 const string DEFAULT_LOG = "logs/sandbox.log";
+const long MAX_NUMBER = 1000000000;   // largest number accepted in any option
 
 // ---------- Message that the child sends through the pipe ----------
 
@@ -75,17 +76,33 @@ struct MonitorData {
 
 MonitorData mon;
 
-// ---------- Signal handling for the time limit ----------
+// ---------- Killing and signal handling ----------
 
-pid_t child_pid = 0;
+volatile pid_t child_pid = 0;
 volatile sig_atomic_t timed_out = 0;
+volatile sig_atomic_t interrupted = 0;   // holds the signal number if interrupted
 
+// Kills the program AND everything it started (its whole process group).
+// The program called setsid(), so its group ID is equal to its process ID.
+void kill_program(pid_t pid) {
+    if (pid <= 1) {
+        return;   // never call kill(0) or kill(-1): that would hit other processes
+    }
+    kill(-pid, SIGKILL);   // the whole group
+    kill(pid, SIGKILL);    // and the program itself
+}
+
+// SIGALRM: the time limit is over
 void on_alarm(int sig) {
     (void)sig;
     timed_out = 1;
-    if (child_pid > 0) {
-        kill(child_pid, SIGKILL);
-    }
+    kill_program(child_pid);
+}
+
+// SIGINT (Ctrl+C), SIGTERM or SIGHUP: the user wants to stop everything
+void on_interrupt(int sig) {
+    interrupted = sig;
+    kill_program(child_pid);
 }
 
 // ---------- Reading information from /proc ----------
@@ -135,9 +152,13 @@ bool read_cpu_seconds(pid_t pid, double &seconds) {
 void *monitor_thread(void *arg) {
     (void)arg;
 
+    // Signals must be handled by the main thread, not by this one
     sigset_t set;
     sigemptyset(&set);
     sigaddset(&set, SIGALRM);
+    sigaddset(&set, SIGINT);
+    sigaddset(&set, SIGTERM);
+    sigaddset(&set, SIGHUP);
     pthread_sigmask(SIG_BLOCK, &set, NULL);
 
     int tick = 0;
@@ -166,7 +187,7 @@ void *monitor_thread(void *arg) {
             if (mon.running && mon.rss_limit_kb > 0 &&
                 rss > mon.rss_limit_kb && !mon.rss_exceeded) {
                 mon.rss_exceeded = true;
-                kill(mon.pid, SIGKILL);
+                kill_program(mon.pid);
             }
             pthread_mutex_unlock(&mon.lock);
 
@@ -204,9 +225,13 @@ string user_name(uid_t uid) {
     return to_string((long)uid);
 }
 
-// Replace control characters (such as newlines) so nobody can fake log lines
+// Shortens long text and replaces control characters (such as newlines)
+// so nobody can fake log lines or fill the log with huge lines
 string clean(const string &s) {
     string r = s;
+    if (r.size() > 500) {
+        r = r.substr(0, 500) + "...";
+    }
     for (size_t k = 0; k < r.size(); k++) {
         if ((unsigned char)r[k] < 32) {
             r[k] = ' ';
@@ -293,13 +318,16 @@ void print_usage(const char *name) {
     cerr << "  --no-net         no network access (needs: sudo " << name << " ...)" << endl;
     cerr << "  --log FILE       write the log to FILE (default: " << DEFAULT_LOG << ")" << endl;
     cerr << "  --no-log         do not write a log line for this run" << endl;
+    cerr << "  --               end of options (the program name follows)" << endl;
 }
 
+// Converts text to a number between 1 and MAX_NUMBER
 bool parse_number(const char *text, long &value) {
     char *end = NULL;
     errno = 0;
     value = strtol(text, &end, 10);
-    if (errno != 0 || end == text || *end != '\0' || value <= 0) {
+    if (errno != 0 || end == text || *end != '\0' ||
+        value <= 0 || value > MAX_NUMBER) {
         return false;
     }
     return true;
@@ -326,6 +354,10 @@ int main(int argc, char *argv[]) {
     // 1. Read the options (they must come before the program name)
     int i = 1;
     while (i < argc && strncmp(argv[i], "--", 2) == 0) {
+        if (strcmp(argv[i], "--") == 0) {          // "--" ends the options
+            i += 1;
+            break;
+        }
         if (strcmp(argv[i], "--live") == 0) {      // options without a number
             live = true;
             i += 1;
@@ -356,8 +388,8 @@ int main(int argc, char *argv[]) {
         }
         long value;
         if (!parse_number(argv[i + 1], value)) {
-            cerr << "sandbox: " << argv[i]
-                 << " needs a positive whole number" << endl;
+            cerr << "sandbox: " << argv[i] << " needs a positive whole number "
+                 << "(at most " << MAX_NUMBER << ")" << endl;
             return 1;
         }
         if (strcmp(argv[i], "--time") == 0)        time_limit = value;
@@ -433,13 +465,22 @@ int main(int argc, char *argv[]) {
         limits.erase(limits.size() - 1);   // remove the trailing space
     }
 
-    // 4. Install the handler for SIGALRM
+    // 4. Install the signal handlers
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = on_alarm;
     sigemptyset(&sa.sa_mask);
     sa.sa_flags = 0;
     sigaction(SIGALRM, &sa, NULL);
+
+    struct sigaction si;
+    memset(&si, 0, sizeof(si));
+    si.sa_handler = on_interrupt;
+    sigemptyset(&si.sa_mask);
+    si.sa_flags = 0;
+    sigaction(SIGINT, &si, NULL);    // Ctrl+C
+    sigaction(SIGTERM, &si, NULL);   // kill <sandbox pid>
+    sigaction(SIGHUP, &si, NULL);    // terminal window closed
 
     // 5. Create the pipe BEFORE fork (closes automatically on a successful exec)
     int pipefd[2];
@@ -461,12 +502,16 @@ int main(int argc, char *argv[]) {
     if (pid == 0) {
         close(pipefd[0]);   // the child only writes
 
-        // (a) Network isolation: must happen while we are still root
+        // (a) Own session and process group: the group ID becomes our process ID,
+        //     so the parent can kill the program and everything it starts.
+        setsid();
+
+        // (b) Network isolation: must happen while we are still root
         if (no_net && unshare(CLONE_NEWNET) != 0) {
             report_and_exit(pipefd[1], STAGE_NET, 126);
         }
 
-        // (b) Drop root: groups first, then group ID, then user ID last
+        // (c) Drop root: groups first, then group ID, then user ID last
         if (must_drop) {
             if (setgroups(0, NULL) != 0 ||
                 setgid(drop_gid) != 0 ||
@@ -480,7 +525,7 @@ int main(int argc, char *argv[]) {
             }
         }
 
-        // (c) Resource limits (now applied to a normal user)
+        // (d) Resource limits (now applied to a normal user)
         set_limit(RLIMIT_CORE, 0, 0);   // no core dump files
 
         if (cpu_limit > 0 &&
@@ -504,7 +549,7 @@ int main(int argc, char *argv[]) {
             }
         }
 
-        // (d) Become the target program
+        // (e) Become the target program
         execvp(argv[prog_index], &argv[prog_index]);
 
         // Only reached if execvp FAILED
@@ -524,7 +569,7 @@ int main(int argc, char *argv[]) {
 
     if (got < 0) {
         perror("sandbox: cannot read from pipe");
-        kill(pid, SIGKILL);
+        kill_program(pid);
         waitpid(pid, NULL, 0);
         return 1;
     }
@@ -605,6 +650,10 @@ int main(int argc, char *argv[]) {
     gettimeofday(&t1, NULL);
     double elapsed = (t1.tv_sec - t0.tv_sec) + (t1.tv_usec - t0.tv_usec) / 1000000.0;
 
+    // Stop anything the program left behind. kill() succeeds only if at least
+    // one process was still in the group.
+    bool leftovers = (kill(-pid, SIGKILL) == 0);
+
     // 12. Stop the monitor thread
     if (monitor_started) {
         pthread_mutex_lock(&mon.lock);
@@ -635,7 +684,11 @@ int main(int argc, char *argv[]) {
         }
     } else if (WIFSIGNALED(status)) {
         term_sig = WTERMSIG(status);
-        if (mon.rss_exceeded && term_sig == SIGKILL) {
+        if (interrupted != 0 && term_sig == SIGKILL) {
+            result = "INTERRUPTED";
+            detail = string("the sandbox received ") + strsignal(interrupted)
+                     + ", the program was stopped";
+        } else if (mon.rss_exceeded && term_sig == SIGKILL) {
             result = "MEMORY LIMIT EXCEEDED";
             detail = "real memory went above " + to_string(rss_limit)
                      + " MB, killed by the monitor";
@@ -659,6 +712,9 @@ int main(int argc, char *argv[]) {
                           + " MB virtual memory limit";
             }
         }
+    }
+    if (leftovers) {
+        detail += "; leftover child processes were stopped";
     }
 
     double user_s = usage.ru_utime.tv_sec + usage.ru_utime.tv_usec / 1000000.0;
