@@ -1,5 +1,6 @@
 #include <iostream>
 #include <iomanip>
+#include <sstream>
 #include <string>
 #include <fstream>
 #include <cstdio>
@@ -11,14 +12,18 @@
 #include <fcntl.h>
 #include <sched.h>
 #include <grp.h>
+#include <pwd.h>
 #include <pthread.h>
 #include <unistd.h>
 #include <sys/types.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <sys/time.h>
 #include <sys/resource.h>
 
 using namespace std;
+
+const string DEFAULT_LOG = "logs/sandbox.log";
 
 // ---------- Message that the child sends through the pipe ----------
 
@@ -178,6 +183,101 @@ void *monitor_thread(void *arg) {
     return NULL;
 }
 
+// ---------- Logging ----------
+
+// Current date and time as text, for example "2026-12-26 14:03:11"
+string timestamp() {
+    time_t t = time(NULL);
+    struct tm tmv;
+    localtime_r(&t, &tmv);
+    char buf[32];
+    strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &tmv);
+    return string(buf);
+}
+
+// Name of the user with this ID (falls back to the number)
+string user_name(uid_t uid) {
+    struct passwd *pw = getpwuid(uid);
+    if (pw != NULL) {
+        return string(pw->pw_name);
+    }
+    return to_string((long)uid);
+}
+
+// Replace control characters (such as newlines) so nobody can fake log lines
+string clean(const string &s) {
+    string r = s;
+    for (size_t k = 0; k < r.size(); k++) {
+        if ((unsigned char)r[k] < 32) {
+            r[k] = ' ';
+        }
+    }
+    return r;
+}
+
+// Builds one log line. exit_code is -1 and term_sig is 0 when not applicable.
+string make_log_line(const string &user, const string &cmd, const string &limits,
+                     const string &result, const string &detail,
+                     int exit_code, int term_sig,
+                     double run, double cpu, double peak_mb) {
+    ostringstream out;
+    out << fixed << setprecision(2);
+    out << "[" << timestamp() << "] user=" << clean(user)
+        << " cmd=\"" << clean(cmd) << "\""
+        << " limits=\"" << clean(limits) << "\""
+        << " result=\"" << clean(result) << "\""
+        << " detail=\"" << clean(detail) << "\"";
+    if (exit_code >= 0) out << " exit=" << exit_code; else out << " exit=-";
+    if (term_sig > 0)   out << " signal=" << term_sig; else out << " signal=-";
+    out << " run=" << run << "s cpu=" << cpu << "s peak=" << peak_mb << "MB" << endl;
+    return out.str();
+}
+
+// Adds one line to the log file. Returns false (and sets error) on failure.
+bool append_log(const string &path, const string &line,
+                bool must_drop, uid_t uid, gid_t gid, string &error) {
+    // Under sudo we are root. A root process must never open a path chosen
+    // by the user (a symlink could point to a system file), so for the
+    // duration of the write we act as the normal user.
+    if (must_drop) {
+        if (setegid(gid) != 0 || seteuid(uid) != 0) {
+            error = strerror(errno);
+            int r1 = seteuid(0);
+            int r2 = setegid(0);
+            (void)r1;
+            (void)r2;
+            return false;
+        }
+    }
+
+    if (path == DEFAULT_LOG) {
+        mkdir("logs", 0755);   // fine if it already exists
+    }
+
+    bool ok = false;
+    // O_APPEND + one single write() keeps lines from different runs apart
+    int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0644);
+    if (fd < 0) {
+        error = strerror(errno);
+    } else {
+        ssize_t n = write(fd, line.c_str(), line.size());
+        if (n == (ssize_t)line.size()) {
+            ok = true;
+        } else {
+            error = "write failed";
+        }
+        close(fd);
+    }
+
+    if (must_drop) {
+        int r1 = seteuid(0);   // back to root
+        int r2 = setegid(0);
+        (void)r1;
+        (void)r2;
+    }
+    return ok;
+}
+
 // ---------- Helper functions ----------
 
 void print_usage(const char *name) {
@@ -191,6 +291,8 @@ void print_usage(const char *name) {
     cerr << "  --fsize MB       max size of any file the program writes" << endl;
     cerr << "  --live           show a live status line every second" << endl;
     cerr << "  --no-net         no network access (needs: sudo " << name << " ...)" << endl;
+    cerr << "  --log FILE       write the log to FILE (default: " << DEFAULT_LOG << ")" << endl;
+    cerr << "  --no-log         do not write a log line for this run" << endl;
 }
 
 bool parse_number(const char *text, long &value) {
@@ -218,6 +320,8 @@ int main(int argc, char *argv[]) {
     long proc_limit = 0, fsize_limit = 0;   // 0 means "no limit"
     bool live = false;
     bool no_net = false;
+    bool use_log = true;
+    string log_path = DEFAULT_LOG;
 
     // 1. Read the options (they must come before the program name)
     int i = 1;
@@ -230,6 +334,20 @@ int main(int argc, char *argv[]) {
         if (strcmp(argv[i], "--no-net") == 0) {
             no_net = true;
             i += 1;
+            continue;
+        }
+        if (strcmp(argv[i], "--no-log") == 0) {
+            use_log = false;
+            i += 1;
+            continue;
+        }
+        if (strcmp(argv[i], "--log") == 0) {       // this option takes a file name
+            if (i + 1 >= argc) {
+                print_usage(argv[0]);
+                return 1;
+            }
+            log_path = argv[i + 1];
+            i += 2;
             continue;
         }
         if (i + 1 >= argc) {
@@ -289,7 +407,33 @@ int main(int argc, char *argv[]) {
         drop_gid = (gid_t)g;
     }
 
-    // 3. Install the handler for SIGALRM
+    // 3. Text that describes this run (used in the report and the log)
+    string user = user_name(must_drop ? drop_uid : getuid());
+
+    string command;
+    for (int k = prog_index; k < argc; k++) {
+        if (k > prog_index) {
+            command += " ";
+        }
+        command += argv[k];
+    }
+
+    ostringstream lim;
+    if (time_limit > 0)  lim << "time=" << time_limit << "s ";
+    if (cpu_limit > 0)   lim << "cpu=" << cpu_limit << "s ";
+    if (mem_limit > 0)   lim << "mem=" << mem_limit << "MB ";
+    if (rss_limit > 0)   lim << "rss=" << rss_limit << "MB ";
+    if (proc_limit > 0)  lim << "procs=" << proc_limit << " ";
+    if (fsize_limit > 0) lim << "fsize=" << fsize_limit << "MB ";
+    if (no_net)          lim << "net=isolated ";
+    string limits = lim.str();
+    if (limits.empty()) {
+        limits = "none";
+    } else {
+        limits.erase(limits.size() - 1);   // remove the trailing space
+    }
+
+    // 4. Install the handler for SIGALRM
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = on_alarm;
@@ -297,14 +441,14 @@ int main(int argc, char *argv[]) {
     sa.sa_flags = 0;
     sigaction(SIGALRM, &sa, NULL);
 
-    // 4. Create the pipe BEFORE fork (closes automatically on a successful exec)
+    // 5. Create the pipe BEFORE fork (closes automatically on a successful exec)
     int pipefd[2];
     if (pipe2(pipefd, O_CLOEXEC) < 0) {
         perror("sandbox: pipe failed");
         return 1;
     }
 
-    // 5. Create the child process
+    // 6. Create the child process
     pid_t pid = fork();
 
     if (pid < 0) {
@@ -312,7 +456,7 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    // 6. Child: build the cage, then become the target program.
+    // 7. Child: build the cage, then become the target program.
     //    On any failure, report it through the pipe.
     if (pid == 0) {
         close(pipefd[0]);   // the child only writes
@@ -367,7 +511,7 @@ int main(int argc, char *argv[]) {
         report_and_exit(pipefd[1], STAGE_EXEC, 127);
     }
 
-    // 7. Parent: close its copy of the write end, then wait for the pipe result
+    // 8. Parent: close its copy of the write end, then wait for the pipe result
     close(pipefd[1]);
     child_pid = pid;
 
@@ -386,16 +530,24 @@ int main(int argc, char *argv[]) {
     }
     if (got == (ssize_t)sizeof(err)) {
         waitpid(pid, NULL, 0);   // collect the child (no zombie)
-        cerr << "[SANDBOX] SETUP FAILED: cannot " << stage_text(err.stage)
-             << ": " << strerror(err.err) << endl;
+        string why = string("cannot ") + stage_text(err.stage) + ": " + strerror(err.err);
+        cerr << "[SANDBOX] SETUP FAILED: " << why << endl;
         if (err.stage == STAGE_EXEC) {
             cerr << "[SANDBOX]   program: " << argv[prog_index] << endl;
+        }
+        if (use_log) {
+            string log_error;
+            string line = make_log_line(user, command, limits, "SETUP FAILED", why,
+                                        -1, 0, 0, 0, 0);
+            if (!append_log(log_path, line, must_drop, drop_uid, drop_gid, log_error)) {
+                cerr << "[SANDBOX] could not write log: " << log_error << endl;
+            }
         }
         return 1;
     }
     // got == 0 means end-of-file: execvp worked, the program is running
 
-    // 8. Show the rules
+    // 9. Show the rules
     cout << "[SANDBOX] Started process " << pid << endl;
     if (time_limit > 0)  cout << "[SANDBOX]   time limit:   " << time_limit << " s (real time)" << endl;
     if (cpu_limit > 0)   cout << "[SANDBOX]   CPU limit:    " << cpu_limit << " s" << endl;
@@ -407,7 +559,7 @@ int main(int argc, char *argv[]) {
     if (must_drop)       cout << "[SANDBOX]   runs as user: " << drop_uid
                               << " (root privileges dropped)" << endl;
 
-    // 9. Start the monitor thread
+    // 10. Start the monitor thread
     pthread_mutex_init(&mon.lock, NULL);
     mon.pid = pid;
     mon.running = true;
@@ -429,29 +581,31 @@ int main(int argc, char *argv[]) {
         monitor_started = true;
     }
 
-    time_t start = time(NULL);
+    struct timeval t0, t1;
+    gettimeofday(&t0, NULL);
     if (time_limit > 0) {
         alarm((unsigned int)time_limit);
     }
 
-    // 10. Wait for the child
+    // 11. Wait for the child
     int status = 0;
     struct rusage usage;
     memset(&usage, 0, sizeof(usage));
-    pid_t result;
+    pid_t result_pid;
     do {
-        result = wait4(pid, &status, 0, &usage);
-    } while (result < 0 && errno == EINTR);
+        result_pid = wait4(pid, &status, 0, &usage);
+    } while (result_pid < 0 && errno == EINTR);
 
-    if (result < 0) {
+    if (result_pid < 0) {
         perror("sandbox: wait4 failed");
         return 1;
     }
 
     alarm(0);
-    time_t elapsed = time(NULL) - start;
+    gettimeofday(&t1, NULL);
+    double elapsed = (t1.tv_sec - t0.tv_sec) + (t1.tv_usec - t0.tv_usec) / 1000000.0;
 
-    // 11. Stop the monitor thread
+    // 12. Stop the monitor thread
     if (monitor_started) {
         pthread_mutex_lock(&mon.lock);
         mon.running = false;
@@ -460,35 +614,49 @@ int main(int argc, char *argv[]) {
     }
     pthread_mutex_destroy(&mon.lock);
 
-    // 12. Report how the child ended
+    // 13. Decide the verdict
+    string result = "UNKNOWN";
+    string detail = "";
+    int exit_code = -1;
+    int term_sig = 0;
+
     if (WIFEXITED(status)) {
-        int code = WEXITSTATUS(status);
-        cout << "[SANDBOX] Process exited normally with code " << code << endl;
-        if (code != 0 && mem_limit > 0) {
-            cout << "[SANDBOX] Note: if the program reported an allocation error, "
-                 << "it hit the " << mem_limit << " MB virtual memory limit" << endl;
+        exit_code = WEXITSTATUS(status);
+        if (exit_code == 0) {
+            result = "COMPLETED";
+            detail = "exited normally with code 0";
+        } else {
+            result = "EXITED WITH ERROR";
+            detail = "exit code " + to_string(exit_code);
+            if (mem_limit > 0) {
+                detail += " (if it reported an allocation error, it hit the "
+                          + to_string(mem_limit) + " MB virtual memory limit)";
+            }
         }
     } else if (WIFSIGNALED(status)) {
-        int sig = WTERMSIG(status);
-        if (mon.rss_exceeded && sig == SIGKILL) {
-            cout << "[SANDBOX] MEMORY LIMIT EXCEEDED: killed by monitor "
-                 << "(real memory above " << rss_limit << " MB)" << endl;
-        } else if (timed_out && sig == SIGKILL) {
-            cout << "[SANDBOX] TIME LIMIT EXCEEDED: killed after "
-                 << time_limit << " seconds" << endl;
-        } else if (sig == SIGXCPU || (sig == SIGKILL && cpu_limit > 0)) {
-            cout << "[SANDBOX] CPU TIME LIMIT EXCEEDED: killed after "
-                 << cpu_limit << " seconds of CPU time" << endl;
-        } else if (sig == SIGXFSZ) {
-            cout << "[SANDBOX] FILE SIZE LIMIT EXCEEDED: program tried to write "
-                 << "a file bigger than " << fsize_limit << " MB" << endl;
+        term_sig = WTERMSIG(status);
+        if (mon.rss_exceeded && term_sig == SIGKILL) {
+            result = "MEMORY LIMIT EXCEEDED";
+            detail = "real memory went above " + to_string(rss_limit)
+                     + " MB, killed by the monitor";
+        } else if (timed_out && term_sig == SIGKILL) {
+            result = "TIME LIMIT EXCEEDED";
+            detail = "killed after " + to_string(time_limit) + " seconds";
+        } else if (term_sig == SIGXCPU || (term_sig == SIGKILL && cpu_limit > 0)) {
+            result = "CPU LIMIT EXCEEDED";
+            detail = "killed after " + to_string(cpu_limit) + " seconds of CPU time";
+        } else if (term_sig == SIGXFSZ) {
+            result = "FILE SIZE LIMIT EXCEEDED";
+            detail = "tried to write a file bigger than "
+                     + to_string(fsize_limit) + " MB";
         } else {
-            cout << "[SANDBOX] Process was killed by signal "
-                 << sig << " (" << strsignal(sig) << ")" << endl;
+            result = "KILLED BY SIGNAL";
+            detail = "signal " + to_string(term_sig) + " ("
+                     + strsignal(term_sig) + ")";
             if (mem_limit > 0 &&
-                (sig == SIGSEGV || sig == SIGABRT || sig == SIGBUS)) {
-                cout << "[SANDBOX] Note: this may be caused by the "
-                     << mem_limit << " MB virtual memory limit" << endl;
+                (term_sig == SIGSEGV || term_sig == SIGABRT || term_sig == SIGBUS)) {
+                detail += ", may be caused by the " + to_string(mem_limit)
+                          + " MB virtual memory limit";
             }
         }
     }
@@ -497,14 +665,39 @@ int main(int argc, char *argv[]) {
     double sys_s  = usage.ru_stime.tv_sec + usage.ru_stime.tv_usec / 1000000.0;
     double peak_mb = usage.ru_maxrss / 1024.0;
 
-    cout << fixed << setprecision(2);
-    cout << "[SANDBOX] Run time:    " << elapsed << " seconds" << endl;
-    cout << "[SANDBOX] CPU time:    " << user_s << " s user, "
-         << sys_s << " s system" << endl;
-    cout << "[SANDBOX] Peak memory: " << peak_mb << " MB (from the kernel)" << endl;
-    if (monitor_started) {
-        cout << "[SANDBOX] Monitor:     " << mon.samples << " readings, highest seen "
-             << mon.peak_rss_kb / 1024.0 << " MB" << endl;
+    // 14. Write the log line
+    bool logged = false;
+    string log_error;
+    if (use_log) {
+        string line = make_log_line(user, command, limits, result, detail,
+                                    exit_code, term_sig,
+                                    elapsed, user_s + sys_s, peak_mb);
+        logged = append_log(log_path, line, must_drop, drop_uid, drop_gid, log_error);
     }
+
+    // 15. Print the final report
+    cout << fixed << setprecision(2);
+    cout << endl;
+    cout << "================ SANDBOX REPORT ================" << endl;
+    cout << " Program:      " << command << endl;
+    cout << " Result:       " << result << endl;
+    cout << " Details:      " << detail << endl;
+    cout << " Run time:     " << elapsed << " seconds" << endl;
+    cout << " CPU time:     " << user_s << " s user, " << sys_s << " s system" << endl;
+    cout << " Peak memory:  " << peak_mb << " MB (kernel)";
+    if (monitor_started) {
+        cout << ", " << mon.peak_rss_kb / 1024.0 << " MB (monitor, "
+             << mon.samples << " readings)";
+    }
+    cout << endl;
+    cout << " Limits:       " << limits << endl;
+    if (use_log) {
+        if (logged) {
+            cout << " Log file:     " << log_path << endl;
+        } else {
+            cout << " Log file:     NOT WRITTEN (" << log_error << ")" << endl;
+        }
+    }
+    cout << "================================================" << endl;
     return 0;
 }
