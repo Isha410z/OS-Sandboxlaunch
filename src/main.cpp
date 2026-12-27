@@ -9,6 +9,8 @@
 #include <ctime>
 #include <cerrno>
 #include <fcntl.h>
+#include <sched.h>
+#include <grp.h>
 #include <pthread.h>
 #include <unistd.h>
 #include <sys/types.h>
@@ -25,7 +27,8 @@ struct SetupError {
     int err;     // the errno value of the failure
 };
 
-enum { STAGE_CPU = 1, STAGE_MEM, STAGE_PROCS, STAGE_FSIZE, STAGE_EXEC };
+enum { STAGE_CPU = 1, STAGE_MEM, STAGE_PROCS, STAGE_FSIZE,
+       STAGE_NET, STAGE_PRIV, STAGE_EXEC };
 
 const char *stage_text(int stage) {
     switch (stage) {
@@ -33,6 +36,8 @@ const char *stage_text(int stage) {
         case STAGE_MEM:   return "set the memory limit";
         case STAGE_PROCS: return "set the process limit";
         case STAGE_FSIZE: return "set the file size limit";
+        case STAGE_NET:   return "isolate the network";
+        case STAGE_PRIV:  return "drop root privileges";
         case STAGE_EXEC:  return "run the program";
         default:          return "complete setup";
     }
@@ -185,6 +190,7 @@ void print_usage(const char *name) {
     cerr << "  --procs N        max processes for your user (1 = no new processes)" << endl;
     cerr << "  --fsize MB       max size of any file the program writes" << endl;
     cerr << "  --live           show a live status line every second" << endl;
+    cerr << "  --no-net         no network access (needs: sudo " << name << " ...)" << endl;
 }
 
 bool parse_number(const char *text, long &value) {
@@ -211,12 +217,18 @@ int main(int argc, char *argv[]) {
     long time_limit = 0, cpu_limit = 0, mem_limit = 0, rss_limit = 0;
     long proc_limit = 0, fsize_limit = 0;   // 0 means "no limit"
     bool live = false;
+    bool no_net = false;
 
     // 1. Read the options (they must come before the program name)
     int i = 1;
     while (i < argc && strncmp(argv[i], "--", 2) == 0) {
-        if (strcmp(argv[i], "--live") == 0) {   // this option has no number
+        if (strcmp(argv[i], "--live") == 0) {      // options without a number
             live = true;
+            i += 1;
+            continue;
+        }
+        if (strcmp(argv[i], "--no-net") == 0) {
+            no_net = true;
             i += 1;
             continue;
         }
@@ -250,7 +262,34 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    // 2. Install the handler for SIGALRM
+    // 2. Privileges: --no-net needs root. But the target program must
+    //    NEVER run as root, so we find the normal user to switch back to.
+    if (no_net && geteuid() != 0) {
+        cerr << "sandbox: --no-net needs root privileges. Run it like this:" << endl;
+        cerr << "         sudo " << argv[0] << " --no-net <program> ..." << endl;
+        return 1;
+    }
+
+    bool must_drop = (geteuid() == 0);   // true when started through sudo
+    uid_t drop_uid = 0;
+    gid_t drop_gid = 0;
+    if (must_drop) {
+        long u = 0, g = 0;
+        const char *su = getenv("SUDO_UID");
+        const char *sg = getenv("SUDO_GID");
+        if (su == NULL || sg == NULL ||
+            !parse_number(su, u) || !parse_number(sg, g)) {
+            cerr << "sandbox: running as root, but cannot find the normal user "
+                 << "to switch back to." << endl;
+            cerr << "sandbox: refusing to run a program as root. "
+                 << "Use: sudo ./sandbox ... from your normal account." << endl;
+            return 1;
+        }
+        drop_uid = (uid_t)u;
+        drop_gid = (gid_t)g;
+    }
+
+    // 3. Install the handler for SIGALRM
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = on_alarm;
@@ -258,15 +297,14 @@ int main(int argc, char *argv[]) {
     sa.sa_flags = 0;
     sigaction(SIGALRM, &sa, NULL);
 
-    // 3. Create the pipe BEFORE fork. O_CLOEXEC closes both ends
-    //    automatically when the child calls a successful exec.
+    // 4. Create the pipe BEFORE fork (closes automatically on a successful exec)
     int pipefd[2];
     if (pipe2(pipefd, O_CLOEXEC) < 0) {
         perror("sandbox: pipe failed");
         return 1;
     }
 
-    // 4. Create the child process
+    // 5. Create the child process
     pid_t pid = fork();
 
     if (pid < 0) {
@@ -274,11 +312,31 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    // 5. Child: build the cage, then become the target program.
+    // 6. Child: build the cage, then become the target program.
     //    On any failure, report it through the pipe.
     if (pid == 0) {
         close(pipefd[0]);   // the child only writes
 
+        // (a) Network isolation: must happen while we are still root
+        if (no_net && unshare(CLONE_NEWNET) != 0) {
+            report_and_exit(pipefd[1], STAGE_NET, 126);
+        }
+
+        // (b) Drop root: groups first, then group ID, then user ID last
+        if (must_drop) {
+            if (setgroups(0, NULL) != 0 ||
+                setgid(drop_gid) != 0 ||
+                setuid(drop_uid) != 0) {
+                report_and_exit(pipefd[1], STAGE_PRIV, 126);
+            }
+            // Safety check: it must now be impossible to become root again
+            if (setuid(0) == 0) {
+                errno = EPERM;
+                report_and_exit(pipefd[1], STAGE_PRIV, 126);
+            }
+        }
+
+        // (c) Resource limits (now applied to a normal user)
         set_limit(RLIMIT_CORE, 0, 0);   // no core dump files
 
         if (cpu_limit > 0 &&
@@ -302,14 +360,14 @@ int main(int argc, char *argv[]) {
             }
         }
 
+        // (d) Become the target program
         execvp(argv[prog_index], &argv[prog_index]);
 
         // Only reached if execvp FAILED
         report_and_exit(pipefd[1], STAGE_EXEC, 127);
     }
 
-    // 6. Parent: close its copy of the write end. If we forgot this,
-    //    read() below would never see end-of-file.
+    // 7. Parent: close its copy of the write end, then wait for the pipe result
     close(pipefd[1]);
     child_pid = pid;
 
@@ -327,7 +385,6 @@ int main(int argc, char *argv[]) {
         return 1;
     }
     if (got == (ssize_t)sizeof(err)) {
-        // The child sent an error message: setup failed
         waitpid(pid, NULL, 0);   // collect the child (no zombie)
         cerr << "[SANDBOX] SETUP FAILED: cannot " << stage_text(err.stage)
              << ": " << strerror(err.err) << endl;
@@ -338,7 +395,7 @@ int main(int argc, char *argv[]) {
     }
     // got == 0 means end-of-file: execvp worked, the program is running
 
-    // 7. Show the rules
+    // 8. Show the rules
     cout << "[SANDBOX] Started process " << pid << endl;
     if (time_limit > 0)  cout << "[SANDBOX]   time limit:   " << time_limit << " s (real time)" << endl;
     if (cpu_limit > 0)   cout << "[SANDBOX]   CPU limit:    " << cpu_limit << " s" << endl;
@@ -346,8 +403,11 @@ int main(int argc, char *argv[]) {
     if (rss_limit > 0)   cout << "[SANDBOX]   real memory:  " << rss_limit << " MB" << endl;
     if (proc_limit > 0)  cout << "[SANDBOX]   processes:    " << proc_limit << endl;
     if (fsize_limit > 0) cout << "[SANDBOX]   file size:    " << fsize_limit << " MB" << endl;
+    if (no_net)          cout << "[SANDBOX]   network:      isolated" << endl;
+    if (must_drop)       cout << "[SANDBOX]   runs as user: " << drop_uid
+                              << " (root privileges dropped)" << endl;
 
-    // 8. Start the monitor thread
+    // 9. Start the monitor thread
     pthread_mutex_init(&mon.lock, NULL);
     mon.pid = pid;
     mon.running = true;
@@ -374,7 +434,7 @@ int main(int argc, char *argv[]) {
         alarm((unsigned int)time_limit);
     }
 
-    // 9. Wait for the child
+    // 10. Wait for the child
     int status = 0;
     struct rusage usage;
     memset(&usage, 0, sizeof(usage));
@@ -391,7 +451,7 @@ int main(int argc, char *argv[]) {
     alarm(0);
     time_t elapsed = time(NULL) - start;
 
-    // 10. Stop the monitor thread
+    // 11. Stop the monitor thread
     if (monitor_started) {
         pthread_mutex_lock(&mon.lock);
         mon.running = false;
@@ -400,7 +460,7 @@ int main(int argc, char *argv[]) {
     }
     pthread_mutex_destroy(&mon.lock);
 
-    // 11. Report how the child ended
+    // 12. Report how the child ended
     if (WIFEXITED(status)) {
         int code = WEXITSTATUS(status);
         cout << "[SANDBOX] Process exited normally with code " << code << endl;
